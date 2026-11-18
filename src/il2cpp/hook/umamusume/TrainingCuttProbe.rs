@@ -2096,12 +2096,29 @@ fn close_cut_run() {
 // produced before it scaled it, so the peak stays the game's own number and the hit line beside it says what
 // the lever made of it.
 pub(crate) fn note_cut_clock(scale: f32, value: f32) {
+    CUT_CLOCK_LAST_BITS.store(value.to_bits(), atomic::Ordering::Relaxed);
+    CUT_CLOCK_LAST_US.store(gate_clock_us(), atomic::Ordering::Relaxed);
+
     if START.get().is_some() {
         GET_TRAINING_CUT_TIME_SCALE.observe_peak(&[scale as f64, value as f64], value);
     }
     else {
         GET_TRAINING_CUT_TIME_SCALE.sample(value);
     }
+}
+
+// The last scale this door handed the game and when it handed it, on the gate's clock. A stuck live's park line
+// reads the pair to say whether the cut clock was still being fed or went silent long before the stand.
+static CUT_CLOCK_LAST_BITS: AtomicU32 = AtomicU32::new(0);
+static CUT_CLOCK_LAST_US: AtomicI64 = AtomicI64::new(-1);
+
+/// What the cut clock door last handed out, `(scale, age_ms)`. The age is `-1` while this session has crossed
+/// no cut clock.
+pub(crate) fn cut_clock_last() -> (f32, i64) {
+    let last_us = CUT_CLOCK_LAST_US.load(atomic::Ordering::Relaxed);
+    let age_ms = if last_us < 0 { -1 } else { (gate_clock_us() - last_us) / 1000 };
+
+    (f32::from_bits(CUT_CLOCK_LAST_BITS.load(atomic::Ordering::Relaxed)), age_ms)
 }
 
 // Crossings of the helper's own skip door, in a `debug_mode` build the only place that door is watched. Read by
@@ -7264,6 +7281,15 @@ mod tests {
     fn peak_milliseconds_turns_a_timeline_peak_into_an_integer() {
         assert_eq!(peak_milliseconds(2.5f32.to_bits()), 2500);
         assert_eq!(peak_milliseconds(0), 0);
+    }
+
+    #[test]
+    fn the_cut_clock_remembers_what_it_last_handed() {
+        note_cut_clock(3.04, 6.08);
+        let (scale, age_ms) = cut_clock_last();
+
+        assert_eq!(scale, 6.08, "the park line reads the number the door handed the game, not the one it was offered");
+        assert!(age_ms >= 0, "a clock just fed is never older than the session");
     }
 
     #[test]

@@ -59,9 +59,9 @@
 // armed as a counted door for one reason: `field _phaseDict` (`:23306`) is the `Dictionary<PhaseType, AbstractPhase>` a
 // phase change resolves through, so a live that asked for its next phase and did not move and a live that never asked are
 // different failures with different fixes, and only these two readings side by side tell them apart. The park line
-// measures; the first line of a parked phase also makes the one click this lever had never made - the cut
-// control's own `Skip()`, the game's own live skip button, which no measured run had ever crossed and which is
-// what an ending that never arrives would otherwise wait for forever.
+// measures, and it carries the ladder: first line clicks the helper's `CleanupPlaying()`, the door the closed cut left
+// uncrossed, first repeat its `OnEndCutIn()`, second repeat the control's `Skip()`. Run 75 clicked that last door and
+// the reset came before the repeat line could read what the click did.
 //
 // Two of this lever's rules are the player's, not this file's. It never writes the game's own saved skip setting: the
 // client keeps one (`ApplicationSettingSaveLoader::get_IsEnableScenarioLiveSkipGrandLive`,
@@ -98,7 +98,7 @@ use crate::{
         hook::umamusume::{
             AnimationSpeed, SceneManager,
             StoryEventProbe::{doors_armed, open_cut_in_view, training_cut_in_cut_doors},
-            TrainingCuttProbe::{PROBE_DETAIL_LIMIT, REPORT_INTERVAL_SECS, class_for_label, gate_clock_us, helper_skip_crossings, report_due},
+            TrainingCuttProbe::{PROBE_DETAIL_LIMIT, REPORT_INTERVAL_SECS, class_for_label, cut_clock_last, gate_clock_us, helper_skip_crossings, report_due},
         },
         symbols::{get_field_from_name, get_field_ptr},
         types::*,
@@ -187,6 +187,12 @@ def_method_wrapper_fn!(press_live_cut_skip, LIVE_CUT_SKIP_ADDR, (), this: *mut I
 // game's own button would click. Inert while the address is 0 (A4), and the arming line says when it did not resolve.
 def_method_wrapper_fn!(press_control_skip, LIVE_CONTROL_SKIP_ADDR, (), this: *mut Il2CppObject);
 
+// The ladder's helper doors, `CleanupPlaying/0` and `OnEndCutIn/0` (`introspect.log:26972`, `:26971`): a normal cut
+// crosses them, and a parked live's helper leaves them uncrossed (`player-run71.log:3525`, run 75's park line read
+// `CleanupPlaying` 0). Resolved in both build shapes so the park click lands in a `debug_mode` build too.
+def_method_wrapper_fn!(press_helper_cleanup_playing, LIVE_CUT_CLEANUP_ADDR, (), this: *mut Il2CppObject);
+def_method_wrapper_fn!(press_helper_cut_end, LIVE_CUT_END_ADDR, (), this: *mut Il2CppObject);
+
 /// Whether the cut door may be clicked this frame. The live's own cut-in has to be open, and the live's cut control has
 /// to be holding the helper the press is aimed at. An open window with no helper is a press with nothing to click, and a
 /// helper held while no cut is running is a skip nobody asked for.
@@ -235,6 +241,9 @@ static PHASE_SNAP_CUT_DOORS: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsiz
 static CUT_CLOSED_MS: AtomicI64 = AtomicI64::new(-1);
 static PARKS_REPORTED: AtomicUsize = AtomicUsize::new(0);
 static PARK_LAST_MS: AtomicI64 = AtomicI64::new(-1);
+// How many park lines this phase has printed: the escalation ladder hangs one rung on each, and the count restarts
+// where the park clock does.
+static PARK_LINES_PHASE: AtomicUsize = AtomicUsize::new(0);
 
 // The helper the press door belongs to. It is read off the cut control on the frame the click lands on, never kept.
 static mut FIELD_CUT_HELPER: *mut FieldInfo = std::ptr::null_mut();
@@ -295,6 +304,10 @@ static CUT_GAME_SKIPS: AtomicUsize = AtomicUsize::new(0);
 static CONTROL_ESCALATIONS: AtomicUsize = AtomicUsize::new(0);
 static CUT_OUR_SKIPS: AtomicUsize = AtomicUsize::new(0);
 static CUT_OUR_SKIP_CROSSINGS: AtomicUsize = AtomicUsize::new(0);
+// The clicks this build made on the stepped helper's `CleanupPlaying()` and `OnEndCutIn()`, each rung with its own
+// budget and kept apart from the control's `Skip()` so the census can say which rung of the ladder a session spent.
+static HELPER_CLEANUP_ESCALATIONS: AtomicUsize = AtomicUsize::new(0);
+static HELPER_END_ESCALATIONS: AtomicUsize = AtomicUsize::new(0);
 // The helper's own pair, counted apart from the control's `Play()`: run 70 put 0 openings on `Play()` and one on the
 // helper, and a census that cannot tell those apart cannot say why a press did or did not happen.
 static CUT_INS_OPENED: AtomicUsize = AtomicUsize::new(0);
@@ -405,12 +418,31 @@ pub(crate) fn park_due(phase_changes: usize, phase_stood_ms: i64, now_ms: i64, l
     phase_changes > 0 && phase_stood_ms >= PARK_AFTER_MS && (last_park_ms < 0 || now_ms - last_park_ms >= PARK_REPEAT_MS)
 }
 
-/// Whether a park line is followed by this build's one click on the cut control's own `Skip()`: the click rides
-/// the phase's first park line (`first_line`, before any repeat has printed), needs the control this frame's
-/// controller handed, and stays inside the session's escalation budget. The repeat lines then read whether the
-/// wait moved after the click or stood through it.
-pub(crate) fn escalate_due(first_line: bool, control_held: bool, escalations: usize, limit: usize) -> bool {
-    first_line && control_held && escalations < limit
+/// Whether one rung of the park ladder may click: the object and its door address are there, and the rung's own
+/// session budget is not spent.
+pub(crate) fn escalate_due(door_held: bool, escalations: usize, limit: usize) -> bool {
+    door_held && escalations < limit
+}
+
+/// Which rung of the escalation ladder one park line of this phase carries. By the first line of a run 75 shape
+/// park the cut window had closed, its `OnEndCutIn` had crossed once, and `CleanupPlaying` stayed uncrossed through
+/// the stand, so the door the cut left uncrossed clicks first, the ending continuation that crossed once clicks
+/// second, and the door no measured run has ever crossed, the control's `Skip()`, clicks last.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ParkRung {
+    Cleanup,
+    End,
+    Skip,
+    None,
+}
+
+pub(crate) fn park_rung(line: usize) -> ParkRung {
+    match line {
+        1 => ParkRung::Cleanup,
+        2 => ParkRung::End,
+        3 => ParkRung::Skip,
+        _ => ParkRung::None,
+    }
 }
 
 /// Whether a visit whose door opened has gone too long without a click to leave unreported.
@@ -616,6 +648,7 @@ fn note_phase_change(phase: *mut Il2CppObject) {
     PHASE_SNAP_CUT_DOORS[1].store(cleanup, Ordering::Relaxed);
     PHASE_SNAP_CUT_DOORS[2].store(terminate, Ordering::Relaxed);
     PARK_LAST_MS.store(-1, Ordering::Relaxed);
+    PARK_LINES_PHASE.store(0, Ordering::Relaxed);
 }
 
 /// The press door's session total, from whichever module is holding it: this module's own watch when the probes are off,
@@ -648,6 +681,53 @@ fn report_refusal(hold: GateHold) {
     }
 }
 
+/// Click one rung of the park ladder on the object this frame's controller handed, guarded by `PRESS_INSIDE` so
+/// this build's own click is not read as the game crossing its next door. `door_held` means the caller read an
+/// object and its address resolved: a parked helper is the stepped one, since its timeline is what the line is
+/// still counting.
+unsafe fn escalate_park_click(
+    press: fn(*mut Il2CppObject),
+    door_held: bool,
+    object: *mut Il2CppObject,
+    counter: &AtomicUsize,
+    rung: &'static str,
+    door: &str,
+    object_name: &str,
+    phase_label: &str,
+    phase: *mut Il2CppObject,
+    stood: i64,
+) {
+    if !escalate_due(door_held, counter.load(Ordering::Relaxed), ESCALATE_LIMIT) {
+        if door_held {
+            return;
+        }
+
+        warn!("Grand Live skip escalate {rung} not made: this frame's live top handed no {object_name} whose door address resolved");
+
+        return;
+    }
+
+    if PRESS_INSIDE.swap(true, Ordering::AcqRel) {
+        let dropped = PRESS_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+
+        if dropped <= PROBE_DETAIL_LIMIT {
+            warn!("Grand Live skip escalation {rung} dropped: a press is already inside a live skip door for {object:p}");
+        }
+
+        return;
+    }
+
+    press(object);
+
+    PRESS_INSIDE.store(false, Ordering::Release);
+
+    let escalated = counter.fetch_add(1, Ordering::Relaxed) + 1;
+
+    warn!(
+        "Grand Live skip escalate {rung} {escalated}: clicked {door} on {object:p} {stood} ms into the parked {phase_label} on {phase:p}; the repeat park lines of this phase will say whether `SetNextPhase` crossed after the click",
+    );
+}
+
 /// The park line: what the live top is standing in, how long it has stood there, and what crossed while it stood. Every
 /// number is a delta since this phase began, so the line says whether the game is still working at the cut or has stopped
 /// asking for the next phase. It prints when the wait passes `PARK_AFTER_MS` and again on `PARK_REPEAT_MS` while the same
@@ -664,8 +744,6 @@ unsafe fn report_park_if_due(this: *mut Il2CppObject, phase: *mut Il2CppObject, 
     if reported > PARK_REPORT_LIMIT {
         return;
     }
-
-    let first_line = PARK_LAST_MS.load(Ordering::Relaxed) < 0;
 
     PARK_LAST_MS.store(now, Ordering::Relaxed);
 
@@ -702,38 +780,37 @@ unsafe fn report_park_if_due(this: *mut Il2CppObject, phase: *mut Il2CppObject, 
     let top_note = flag_text(read_flag(this, FIELD_IS_GRAND_LIVE_TOP));
     let control = read_object(this, FIELD_CUT_CONTROL);
     let bgm_note = flag_text(read_flag(control, FIELD_CUT_BGM_PLAYING));
+    let (cut_scale, cut_scale_age) = cut_clock_last();
+    let scale_note = if cut_scale_age >= 0 {
+        format!("the training cut clock last handed {cut_scale:.3} {cut_scale_age} ms ago")
+    }
+    else {
+        "the training cut clock has never been crossed this session".to_string()
+    };
 
     warn!(
-        "Grand Live skip park {reported}: the live top has stood in {phase_label} on {phase:p} for {stood} ms on frame {frames} of its `UpdateView`, {closed_note}; inside this phase `SetNextPhase` crossed {sets} times, {asked_note}; the skip door crossed {other_skips} times by the game or the player and {our_skips} by this build; the cut control crossed `Play()` {plays} and `Stop()` or `Cleanup()` {stops}; {cut_doors} since this phase began; `_isGrandLiveTop` reads {top_note} and the cut control's `_isPlayingBGM` reads {bgm_note}",
+        "Grand Live skip park {reported}: the live top has stood in {phase_label} on {phase:p} for {stood} ms on frame {frames} of its `UpdateView`, {closed_note}; inside this phase `SetNextPhase` crossed {sets} times, {asked_note}; the skip door crossed {other_skips} times by the game or the player and {our_skips} by this build; the cut control crossed `Play()` {plays} and `Stop()` or `Cleanup()` {stops}; {cut_doors} since this phase began; `_isGrandLiveTop` reads {top_note} and the cut control's `_isPlayingBGM` reads {bgm_note}; {scale_note}",
     );
 
-    // The escalation the park line was built to make possible: a live whose cut runtime steps and never
-    // terminates waits for an ending nothing clicks, so this build clicks the ending the game's own button
-    // would - the cut control's `Skip()`, the door no measured run has ever seen crossed. Once per parked
-    // phase, on its first park line, through the game's own door on the object this frame's controller
-    // handed; the repeat park lines then say whether `SetNextPhase` crossed after the click or not.
-    if escalate_due(first_line, !control.is_null(), CONTROL_ESCALATIONS.load(Ordering::Relaxed), ESCALATE_LIMIT) {
-        if PRESS_INSIDE.swap(true, Ordering::AcqRel) {
-            let dropped = PRESS_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    // The ladder the park line carries. One rung per line: the door the closed cut left uncrossed, then the
+    // ending continuation that crossed once, then the door no measured run has ever crossed, each on its own
+    // budget and clicked through the game's own door on the object this frame's controller handed. The repeat
+    // lines read whether `SetNextPhase` crossed after the click in front of them.
+    let helper = read_object(control, FIELD_CUT_HELPER);
+    let cleanup_held = !helper.is_null() && LIVE_CUT_CLEANUP_ADDR != 0;
+    let end_held = !helper.is_null() && LIVE_CUT_END_ADDR != 0;
 
-            if dropped <= PROBE_DETAIL_LIMIT {
-                warn!("Grand Live skip escalation {reported} dropped: a press is already inside a live skip door for {control:p}");
-            }
+    match park_rung(PARK_LINES_PHASE.fetch_add(1, Ordering::Relaxed) + 1) {
+        ParkRung::Cleanup => {
+            escalate_park_click(press_helper_cleanup_playing, cleanup_held, helper, &HELPER_CLEANUP_ESCALATIONS, "cleanup", "the stepped helper's own `CleanupPlaying()`", "helper", &phase_label, phase, stood);
         }
-        else {
-            press_control_skip(control);
-
-            PRESS_INSIDE.store(false, Ordering::Release);
-
-            let escalated = CONTROL_ESCALATIONS.fetch_add(1, Ordering::Relaxed) + 1;
-
-            warn!(
-                "Grand Live skip escalate {escalated}: clicked the live cut control's own `Skip()` on {control:p} {stood} ms into the parked {phase_label} on {phase:p}, the door no measured run had ever seen crossed; the repeat park lines of this phase will say whether `SetNextPhase` crossed after the click",
-            );
+        ParkRung::End => {
+            escalate_park_click(press_helper_cut_end, end_held, helper, &HELPER_END_ESCALATIONS, "end", "the helper's own `OnEndCutIn()`, the cut's ending continuation", "helper", &phase_label, phase, stood);
         }
-    }
-    else if first_line && control.is_null() {
-        warn!("Grand Live skip escalate {reported} not made: this frame's live top handed no `field _cutControl` to click");
+        ParkRung::Skip => {
+            escalate_park_click(press_control_skip, !control.is_null(), control, &CONTROL_ESCALATIONS, "skip", "the live cut control's own `Skip()`, the door no measured run had ever seen crossed", "cut control", &phase_label, phase, stood);
+        }
+        ParkRung::None => {}
     }
 }
 
@@ -756,6 +833,7 @@ fn open_visit(view: i32) {
     PHASE_CHANGES.store(0, Ordering::Relaxed);
     CUT_CLOSED_MS.store(-1, Ordering::Relaxed);
     PARK_LAST_MS.store(-1, Ordering::Relaxed);
+    PARK_LINES_PHASE.store(0, Ordering::Relaxed);
     CUT_SKIP_BASELINE.store(
         if CUT_WATCHED_HERE.load(Ordering::Relaxed) { CUT_SKIPS_WATCHED.load(Ordering::Relaxed) } else { helper_skip_crossings() },
         Ordering::Relaxed,
@@ -1214,7 +1292,7 @@ pub fn report_if_due() {
 
     let now_us = gate_clock_us();
     let now_sec = now_us / 1_000_000;
-    let totals = HOST_TICKS.load(Ordering::Relaxed) + CUT_OUR_SKIPS.load(Ordering::Relaxed) + CUT_INS_OPENED.load(Ordering::Relaxed) + GAME_CLICKS.load(Ordering::Relaxed) + CUT_GAME_SKIPS.load(Ordering::Relaxed) + CONTROL_ESCALATIONS.load(Ordering::Relaxed);
+    let totals = HOST_TICKS.load(Ordering::Relaxed) + CUT_OUR_SKIPS.load(Ordering::Relaxed) + CUT_INS_OPENED.load(Ordering::Relaxed) + GAME_CLICKS.load(Ordering::Relaxed) + CUT_GAME_SKIPS.load(Ordering::Relaxed) + CONTROL_ESCALATIONS.load(Ordering::Relaxed) + HELPER_CLEANUP_ESCALATIONS.load(Ordering::Relaxed) + HELPER_END_ESCALATIONS.load(Ordering::Relaxed);
     let last_sec = LAST_REPORT_SEC.load(Ordering::Relaxed);
     let last_totals = LAST_TOTALS.load(Ordering::Relaxed);
 
@@ -1228,7 +1306,7 @@ pub fn report_if_due() {
     let skips_watched = skip_door_crossings();
 
     info!(
-        "Grand Live skip census at {now_sec} s: live top frames {host} over {visits} visits and {phases} live phases described, {cut_ins} live cut-in windows opened and {cut_ins_closed} closed as this lever saw them on the helper, {cut_presses} clicks this build made on `SingleModeTrainingCutInHelper::SkipRuntime()` across {our_crossings} crossings of it this module watched, {skip_watched} crossings of that door by the game or the player this session, the training cut-ins sharing it, {control_skips} crossings of the control's own `Skip()` ({escalated} clicked by this build on a park line), {plays} control `Play()` ({bgm_true} with the controls own `_isPlayingBGM` true, {bgm_false} false, {bgm_none} unreadable) and {stops} `Stop()` or `Cleanup()`, {button_clicks} clicks on the live's own button, {dropped} presses dropped, {grand_top} frames a true Grand Live top | press gate closed: {no_cut} frames with no live cut-in open on this screen, {cut_stopped} frames held by the control's own `Stop()` or `Cleanup()` waiting for the next cut-in, {no_helper} frames with no `field _helper` on the cut control | live motion: {moves} phase changes read off `field _currentPhase`, {phase_sets} crossings of `SetNextPhase()` with the last phase asked for numbered {phase_asked}, {parks} park lines printed",
+        "Grand Live skip census at {now_sec} s: live top frames {host} over {visits} visits and {phases} live phases described, {cut_ins} live cut-in windows opened and {cut_ins_closed} closed as this lever saw them on the helper, {cut_presses} clicks this build made on `SingleModeTrainingCutInHelper::SkipRuntime()` across {our_crossings} crossings of it this module watched, {skip_watched} crossings of that door by the game or the player this session, the training cut-ins sharing it, {control_skips} crossings of the control's own `Skip()` ({escalated} clicked by this build on a park line), {cleanup_clicks} clicks this build made on a parked helper's `CleanupPlaying()` and {end_clicks} on its `OnEndCutIn()`, {plays} control `Play()` ({bgm_true} with the controls own `_isPlayingBGM` true, {bgm_false} false, {bgm_none} unreadable) and {stops} `Stop()` or `Cleanup()`, {button_clicks} clicks on the live's own button, {dropped} presses dropped, {grand_top} frames a true Grand Live top | press gate closed: {no_cut} frames with no live cut-in open on this screen, {cut_stopped} frames held by the control's own `Stop()` or `Cleanup()` waiting for the next cut-in, {no_helper} frames with no `field _helper` on the cut control | live motion: {moves} phase changes read off `field _currentPhase`, {phase_sets} crossings of `SetNextPhase()` with the last phase asked for numbered {phase_asked}, {parks} park lines printed",
         host = HOST_TICKS.load(Ordering::Relaxed),
         visits = VISITS_SEEN.load(Ordering::Relaxed),
         phases = PHASES_SEEN.load(Ordering::Relaxed),
@@ -1239,6 +1317,8 @@ pub fn report_if_due() {
         skip_watched = skips_watched,
         control_skips = CUT_GAME_SKIPS.load(Ordering::Relaxed),
         escalated = CONTROL_ESCALATIONS.load(Ordering::Relaxed),
+        cleanup_clicks = HELPER_CLEANUP_ESCALATIONS.load(Ordering::Relaxed),
+        end_clicks = HELPER_END_ESCALATIONS.load(Ordering::Relaxed),
         plays = CUT_PLAYS.load(Ordering::Relaxed),
         bgm_true = CUT_PLAYS_BGM_TRUE.load(Ordering::Relaxed),
         bgm_false = CUT_PLAYS_BGM_FALSE.load(Ordering::Relaxed),
@@ -1306,10 +1386,13 @@ pub fn init(umamusume: *const Il2CppImage) {
     let cut_in_play_addr = unsafe { AnimationSpeed::resolve_method(cut_helper, "OnPlayCutIn", NO_PARAMS, VOID) };
     let cut_in_end_addr = unsafe { AnimationSpeed::resolve_method(cut_helper, "OnEndCutIn", NO_PARAMS, VOID) };
     let cut_skip_addr = unsafe { AnimationSpeed::resolve_method(cut_helper, "SkipRuntime", NO_PARAMS, VOID) };
+    let cut_cleanup_addr = unsafe { AnimationSpeed::resolve_method(cut_helper, "CleanupPlaying", NO_PARAMS, VOID) };
 
     unsafe {
         LIVE_CUT_SKIP_ADDR = cut_skip_addr;
         LIVE_CONTROL_SKIP_ADDR = skip_addr;
+        LIVE_CUT_CLEANUP_ADDR = cut_cleanup_addr;
+        LIVE_CUT_END_ADDR = cut_in_end_addr;
         FIELD_IS_GRAND_LIVE_TOP = get_field_from_name(top_controller, c"_isGrandLiveTop");
         FIELD_CURRENT_PHASE = get_field_from_name(top_controller, c"_currentPhase");
         FIELD_GRAND_LIVE_3D = get_field_from_name(top_controller, c"_grandLive3DController");
@@ -1412,6 +1495,16 @@ pub fn init(umamusume: *const Il2CppImage) {
         }
     }
 
+    // The ladder clicks through these two addresses in both build shapes, so a door that never resolved has to be
+    // named even where no hook of ours was ever going to sit on it.
+    if cut_cleanup_addr == 0 {
+        missing.push("SingleModeTrainingCutInHelper::CleanupPlaying()");
+    }
+
+    if cut_in_end_addr == 0 && !missing.contains(&"SingleModeTrainingCutInHelper::OnEndCutIn()") {
+        missing.push("SingleModeTrainingCutInHelper::OnEndCutIn()");
+    }
+
     // The live flags are not resolved here any more, and the phase class is not looked up by label either: C59's nested
     // type trap makes `class_for_label` miss it (the launch of 2026-10-30 22:54Z printed
     // `no class or no matching overload or no slot: PhaseGrandLiveAnimation` for this lever's own lookup,
@@ -1430,7 +1523,7 @@ pub fn init(umamusume: *const Il2CppImage) {
     }
 
     info!(
-        "Grand Live skip: {installed} of {doors} doors armed on SingleModeScenarioLiveTopController, its Grand Live 3D controller, its SingleModeScenarioLiveCutControl and the SingleModeTrainingCutInHelper that control holds in `field _helper` in every build; the lever clicks `SingleModeTrainingCutInHelper::SkipRuntime()` on that helper while the live's own cut-in is open on the live screen, after {PRESS_SETTLE_MS} ms and {PRESS_SETTLE_FRAMES} frames and up to {PRESS_LIMIT} clicks a visit {PRESS_REASK_MS} ms apart; the cut control's `Play`, `Stop` and `Cleanup`, the live's own `OnLiveButtonClicked`, and the controller's own `SetNextPhase(phase, argument)` are armed as counted doors and are never clicked, and the control's own `Skip` is armed counted and is clicked only where a park line says a phase has stopped: once, on the phase's first park line, up to {ESCALATE_LIMIT} times a session; a phase that stands {PARK_AFTER_MS} ms after this visit last moved to a new phase object prints a park line naming what crossed inside the wait, repeated on {PARK_REPEAT_MS} ms while that phase keeps standing; the cut control's own `field <IsPlayingBGM>k__BackingField` is read only on the frames this module prints a line on and is never written; `_isGrandLiveTop` is read for the log only, because run 67 showed the intermediate Grand Live scenario lives answer false; the game's own saved skip setting is never written",
+        "Grand Live skip: {installed} of {doors} doors armed on SingleModeScenarioLiveTopController, its Grand Live 3D controller, its SingleModeScenarioLiveCutControl and the SingleModeTrainingCutInHelper that control holds in `field _helper` in every build; the lever clicks `SingleModeTrainingCutInHelper::SkipRuntime()` on that helper while the live's own cut-in is open on the live screen, after {PRESS_SETTLE_MS} ms and {PRESS_SETTLE_FRAMES} frames and up to {PRESS_LIMIT} clicks a visit {PRESS_REASK_MS} ms apart; the cut control's `Play`, `Stop` and `Cleanup`, the live's own `OnLiveButtonClicked`, and the controller's own `SetNextPhase(phase, argument)` are armed as counted doors and are never clicked, and the control's own `Skip` is armed counted, while a parked phase gets the ladder, one click per park line and up to {ESCALATE_LIMIT} times a session at each rung: its first line clicks the stepped helper's own `CleanupPlaying()`, its first repeat that helper's own `OnEndCutIn()`, and its second repeat the control's own `Skip()`, the door no measured run had ever crossed; a phase that stands {PARK_AFTER_MS} ms after this visit last moved to a new phase object prints a park line naming what crossed inside the wait and what the training cut clock last handed, repeated on {PARK_REPEAT_MS} ms while that phase keeps standing; the cut control's own `field <IsPlayingBGM>k__BackingField` is read only on the frames this module prints a line on and is never written; `_isGrandLiveTop` is read for the log only, because run 67 showed the intermediate Grand Live scenario lives answer false; the game's own saved skip setting is never written",
     );
 
     if !cut_watch_here {
@@ -1611,11 +1704,21 @@ mod tests {
     }
 
     #[test]
-    fn a_parked_phase_is_escalated_once_by_the_control_its_frame_handed() {
-        assert!(escalate_due(true, true, 0, ESCALATE_LIMIT), "the first park line of a stuck phase clicks the live's own button once");
-        assert!(!escalate_due(false, true, 0, ESCALATE_LIMIT), "a repeat park line reads whether that click moved the wait rather than clicking again");
-        assert!(!escalate_due(true, false, 0, ESCALATE_LIMIT), "a frame that hands no cut control has nothing to click");
-        assert!(!escalate_due(true, true, ESCALATE_LIMIT, ESCALATE_LIMIT), "the session budget is the bound");
+    fn a_park_ladder_rung_clicks_only_while_its_door_and_budget_hold() {
+        assert!(escalate_due(true, 0, ESCALATE_LIMIT), "a rung whose object and door address are there may click");
+        assert!(!escalate_due(false, 0, ESCALATE_LIMIT), "no object, or no resolved door address, means nothing to click");
+        assert!(!escalate_due(true, ESCALATE_LIMIT, ESCALATE_LIMIT), "each rung keeps its own session budget");
+    }
+
+    #[test]
+    fn the_park_ladder_clicks_the_measured_endings_before_the_unmeasured_one() {
+        // By the first park line of a run 75 shape park the cut window had closed, its `OnEndCutIn` had crossed,
+        // and `CleanupPlaying` read 0 through the stand. Run 71's stuck cut had crossed neither ending
+        // (`player-run71.log:3525`). The door the cut left uncrossed goes first.
+        assert_eq!(park_rung(1), ParkRung::Cleanup, "the first line clicks the door the cut left uncrossed");
+        assert_eq!(park_rung(2), ParkRung::End, "the first repeat clicks the ending continuation that crossed once");
+        assert_eq!(park_rung(3), ParkRung::Skip, "the second repeat clicks the door no measured run has ever crossed");
+        assert_eq!(park_rung(4), ParkRung::None, "a fourth line reads what the ladder did instead of clicking again");
     }
 
     #[test]
@@ -1627,28 +1730,30 @@ mod tests {
     }
 
     #[test]
-    fn this_lever_clicks_one_door_and_counts_the_rest_and_writes_no_setting() {
-        // The doors this module arms, spelled as the dump spells them, split into the one it clicks and the ones it
+    fn this_lever_clicks_the_press_and_the_ladder_and_counts_the_rest_and_writes_no_setting() {
+        // The doors this module arms, spelled as the dump spells them, split into the ones it clicks and the ones it
         // only counts, and what it must never reach for. The client's own Grand Live skip setting is a saved flag and
         // stays the player's.
-        let pressed = ["SingleModeTrainingCutInHelper::SkipRuntime()"];
+        let pressed = [
+            "SingleModeTrainingCutInHelper::SkipRuntime()",
+            "SingleModeTrainingCutInHelper::CleanupPlaying()",
+            "SingleModeTrainingCutInHelper::OnEndCutIn()",
+            "SingleModeScenarioLiveCutControl::Skip()",
+        ];
         let counted = [
             "SingleModeScenarioLiveTopController::UpdateView()",
             "SingleModeScenarioLiveTopGrandLive3DController::OnLiveButtonClicked()",
             "SingleModeScenarioLiveCutControl::Play()",
             "SingleModeScenarioLiveCutControl::Stop()",
             "SingleModeScenarioLiveCutControl::Cleanup()",
-            "SingleModeScenarioLiveCutControl::Skip()",
             "SingleModeTrainingCutInHelper::OnPlayCutIn()",
-            "SingleModeTrainingCutInHelper::OnEndCutIn()",
             "SingleModeScenarioLiveTopController::SetNextPhase(phase, argument)",
         ];
         let fields = ["_isGrandLiveTop", "_currentPhase", "_grandLive3DController", "_cutControl", "_helper", "<IsPlayingBGM>k__BackingField"];
 
-        // Run 70 put 1 crossing on the door this lever clicks - the door the player's own click on the skip icon
-        // reached (`player-run70.log:2531`) - and 0 on the control's own `Skip()` across the whole session (`:2628`),
-        // the same answer the other PC's 61 min session gave.
-        assert_eq!(pressed.len(), 1, "one door is clicked, and the run says which one");
+        // Run 70 put 1 crossing on the press door - the door the player's own click on the skip icon reached
+        // (`player-run70.log:2531`) - and the ladder's three rungs are the endings a parked cut leaves behind.
+        assert_eq!(pressed.len(), 4, "the press plus the three ladder rungs, and the run says which ones");
         assert!(!counted.contains(&pressed[0]), "the door clicked is not also a door only counted");
 
         for door in pressed.iter().chain(counted.iter()) {
