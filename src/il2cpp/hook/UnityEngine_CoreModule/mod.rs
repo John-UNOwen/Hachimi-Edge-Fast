@@ -13,6 +13,8 @@ pub mod Behaviour;
 pub mod Component;
 pub mod UnityAction;
 #[cfg(target_os = "android")]
+pub mod SystemInfo;
+#[cfg(target_os = "android")]
 pub mod TouchScreenKeyboard;
 
 #[cfg(target_os = "android")]
@@ -41,6 +43,9 @@ pub const TextureFormat_RGBA32: i32 = 4;
 pub const FullScreenMode_ExclusiveFullScreen: i32 = 0;
 pub const FullScreenMode_FullScreenWindow: i32 = 1;
 pub const FullScreenMode_Windowed: i32 = 3;
+
+#[cfg(target_os = "android")]
+pub const GraphicsDeviceType_Vulkan: i32 = 21;
 
 pub fn init() {
     get_assembly_image_or_return!(image, "UnityEngine.CoreModule.dll");
@@ -75,6 +80,7 @@ pub fn init() {
 
     #[cfg(target_os = "android")]
     {
+        SystemInfo::init(image);
         TouchScreenKeyboard::init(image);
     }
 
