@@ -56,11 +56,17 @@ impl_addr_wrapper_fn!(GetCurrentSceneId, GETCURRENTSCENEID_ADDR, SceneId, this: 
 
 static SCENE_ID_CACHE: atomic::AtomicI32 = atomic::AtomicI32::new(0);
 
+pub fn refresh_scene_id_cache(this: *mut Il2CppObject) {
+    if !this.is_null() {
+        SCENE_ID_CACHE.store(GetCurrentSceneId(this) as i32, atomic::Ordering::Release);
+    }
+}
+
 type AlterUpdateFn = extern "C" fn(this: *mut Il2CppObject);
 def_detour! {
     AlterUpdate(this: *mut Il2CppObject) {
             get_orig_fn!(AlterUpdate, AlterUpdateFn)(this);
-        SCENE_ID_CACHE.store(GetCurrentSceneId(this) as i32, atomic::Ordering::Release);
+        refresh_scene_id_cache(this);
     }
 }
 

@@ -3,21 +3,16 @@ use std::sync::{
     Arc,
 };
 use crate::{
-    core::{Hachimi, gui::{GameOpts, GAME_OPTS_CACHE}, game::Region},
+    core::{Hachimi, live_utils, free_camera::{self, CameraScene}, gui::{GameOpts, GAME_OPTS_CACHE}, game::Region},
     il2cpp::{
         sql::{get_champions_resources, get_champions_live_max_year},
-        symbols::{IEnumerator, MoveNextFn, SingletonLike, get_method_addr},
+        symbols::{IEnumerator, MoveNextFn, SingletonLike, get_field_from_name, get_method_addr},
         types::*, utils::umamusume_enum_options
     }
 };
-#[cfg(target_os = "windows")]
-use crate::windows::free_camera::{self, CameraScene};
-#[cfg(target_os = "windows")]
-use crate::core::live_utils;
-#[cfg(target_os = "windows")]
 use super::Director;
 use super::GraphicSettings::{self, MsaaQuality};
-use super::{HorseRaceInfo, RaceManagerReplayBase};
+use super::{HorseRaceInfo, RaceManagerReplayBase, SceneManager};
 
 // C16: the initialization is reached from two independent paths and nothing recorded that it had
 // already happened. The first is the eager pass at the end of hook arming
@@ -59,9 +54,9 @@ pub fn instance() -> *mut Il2CppObject {
 
 static mut SOFTWARERESET_ADDR: usize = 0;
 impl_addr_wrapper_fn!(SoftwareReset, SOFTWARERESET_ADDR, (), this: *mut Il2CppObject);
+def_field_object_accessors!(get get__sceneManagerInstance, _SCENEMANAGERINSTANCE_FIELD, Il2CppObject);
 
 type GameSystemUpdateFn = extern "C" fn(this: *mut Il2CppObject);
-#[cfg(target_os = "windows")]
 fn apply_free_camera_live_pause_request() {
     if !free_camera::take_toggle_live_pause_request() {
         return;
@@ -79,6 +74,7 @@ def_detour! {
         // whether the race had started and finished. These two refresh the atomics those reads now take,
         // once per game tick, on this thread.
         HorseRaceInfo::refresh_race_state_cache();
+        free_camera::on_race_state_updated();
         RaceManagerReplayBase::refresh_playback_gated_cache();
 
         // C2 barrier item 2: a coroutine door that tripped took itself out of the hook registry from
@@ -139,10 +135,10 @@ def_detour! {
         }
 
         get_orig_fn!(GameSystem_Update, GameSystemUpdateFn)(this);
+        SceneManager::refresh_scene_id_cache(get__sceneManagerInstance(this));
     }
 }
 
-#[cfg(target_os = "windows")]
 type GameSystemLateUpdateFn = extern "C" fn(this: *mut Il2CppObject);
 def_detour! {
     #[cfg(target_os = "windows")]
@@ -274,15 +270,13 @@ pub fn init(umamusume: *const Il2CppImage) {
     unsafe {
         CLASS = GameSystem;
         SOFTWARERESET_ADDR = get_method_addr(GameSystem, c"SoftwareReset", 0);
+        _SCENEMANAGERINSTANCE_FIELD = get_field_from_name(GameSystem, c"_sceneManagerInstance");
     }
 
     let GameSystem_Update_addr = get_method_addr(GameSystem, c"Update", 0);
     new_hook!(GameSystem_Update_addr, GameSystem_Update);
-    #[cfg(target_os = "windows")]
-    {
-        let GameSystem_LateUpdate_addr = get_method_addr(GameSystem, c"LateUpdate", 0);
-        new_hook!(GameSystem_LateUpdate_addr, GameSystem_LateUpdate);
-    }
+    let GameSystem_LateUpdate_addr = get_method_addr(GameSystem, c"LateUpdate", 0);
+    new_hook!(GameSystem_LateUpdate_addr, GameSystem_LateUpdate);
 }
 
 #[cfg(test)]

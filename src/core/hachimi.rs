@@ -1274,6 +1274,8 @@ pub struct Config {
     #[serde(default)]
     pub force_allow_dynamic_camera: bool,
     #[serde(default)]
+    pub free_camera: super::free_camera::FreeCameraConfig,
+    #[serde(default)]
     pub live_theater_allow_same_chara: bool,
     #[serde(default = "Config::default_live_vocals_swap")]
     pub live_vocals_swap: [i32; 6],
@@ -1436,6 +1438,8 @@ pub struct Config {
     pub settings_presets: Vec<SettingsPreset>,
     #[serde(default)]
     pub trainer_live_landscape: bool,
+    #[serde(default = "Config::default_true")]
+    pub live_slider: bool,
     #[serde(default)]
     pub live_slider_always_show: bool,
     #[serde(default)]
