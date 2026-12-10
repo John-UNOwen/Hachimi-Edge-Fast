@@ -35,9 +35,12 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use crate::{
     core::Hachimi,
     il2cpp::{
+        api::{il2cpp_class_get_method_from_name, il2cpp_object_get_class, il2cpp_runtime_invoke},
         hook::umamusume::{
-            AnimationSpeed, InheritFlowProbe,
-            TrainingCuttProbe::{PROBE_DETAIL_LIMIT, class_for_label, gate_clock_us, CutProbe},
+            AnimationSpeed, InheritFlowProbe, SceneManager,
+            TrainingCuttProbe::{
+                self, PROBE_DETAIL_LIMIT, class_for_label, gate_clock_us, CutProbe, SuccessionEndSide,
+            },
         },
         types::*,
     },
@@ -63,7 +66,11 @@ static END_WATCH: CutProbe = CutProbe::traced("SingleModeSuccessionEventViewCont
 
 def_detour! {
     SuccessionEvent_OnEndCuttWatch(this: *mut Il2CppObject, controller: *mut Il2CppObject) {
-            END_WATCH.count();
+            if !admit_end_cutt(this) {
+            return;
+        }
+
+        END_WATCH.count();
 
         get_orig_fn!(SuccessionEvent_OnEndCuttWatch, EndCuttFn)(this, controller);
     }
@@ -140,6 +147,8 @@ pub(crate) fn succession_press_due(armed_ms: i64, frames: i64, now_ms: i64, pres
 /// own `UpdateView` runs. Reports an arm that has not fired, once per arm, and names which of the two waits it is
 /// still in: a cut the game never ended, or a view that never reached its settle.
 pub(crate) fn note_press_window(now_ms: i64) {
+    note_park_silence(now_ms);
+
     let armed = PENDING_ARMED_MS.load(Ordering::Relaxed);
 
     if armed < 0 || PRESSED.load(Ordering::Relaxed) || MISS_REPORTED.load(Ordering::Relaxed) || now_ms - armed < PRESS_MISS_MS {
@@ -185,6 +194,267 @@ pub(crate) fn cut_ends_counted() -> usize {
 
 fn now_ms() -> i64 {
     gate_clock_us() / 1000
+}
+
+// The park rescue. A parked Succession visit is one door sequence: the press crossed, the cut-in played out, and
+// `OnEndCutt`, the view's cut end that sends the inheritance request, never crossed, so the screen waits forever
+// for a callback its own helper never ran. Healthy visits on this client cross `OnEndCutt` 1,295 to 1,300 ms after
+// the press (2026-12-10 session visits 1, 2, 3, 5; run 73 visits 1, 3 to 6; the 2026-11-04 session's three), and
+// the park has been seen with the skip lever off too (C71, run 62), so this is armed in every build and acts on the
+// park itself: once the helper's own timeline has reported its end for `PARK_RESCUE_ENDED_MS` and the press is
+// `PARK_RESCUE_AFTER_PRESS_MS` old with no `OnEndCutt`, it runs that helper's own `OnEndAction` with that helper's own
+// timeline, which is the call the client's cut end makes. Everything is read from the view on a frame the view
+// handed us. `disabled_hooks` on this file's `SuccessionEvent_UpdateView` turns it off with the auto click.
+
+/// How long after the press a visit with no `OnEndCutt` may be rescued. Healthy visits cross at 1.30 s, and the
+/// recorded parks were reset 5 to 10 s after the press (run 72 5.4 s, run 73 5 to 6 s, 2026-12-10 10.1 s), so 2.5 s
+/// is clear of the first and ahead of all of the second.
+pub(crate) const PARK_RESCUE_AFTER_PRESS_MS: i64 = 2_500;
+
+/// How long the helper's timeline must have reported its end before the rescue runs its action. The client's own cut
+/// end crosses `OnEndCutt` on the frame its timeline ends, so a full second of `IsEnd` with no crossing is a cut end
+/// that is not coming.
+pub(crate) const PARK_RESCUE_ENDED_MS: i64 = 1_000;
+
+// `SingleModeSuccessionEvent`, the one view this screen's controller runs on (`AnimationSpeed::INSPIRATION_VIEWS`).
+const SUCCESSION_EVENT_VIEW: i32 = 1501;
+
+// The visit the rescue watches, opened where the game sets the button up, in every build.
+static VISIT_VIEW: AtomicUsize = AtomicUsize::new(0);
+static VISIT_PRESS_MS: AtomicI64 = AtomicI64::new(-1);
+static VISIT_ENDED_SINCE_MS: AtomicI64 = AtomicI64::new(-1);
+static VISIT_END_CROSSINGS: AtomicUsize = AtomicUsize::new(0);
+static VISIT_RESCUED: AtomicBool = AtomicBool::new(false);
+static VISIT_LAST_UPDATE_MS: AtomicI64 = AtomicI64::new(-1);
+static VISIT_SILENCE_REPORTED: AtomicBool = AtomicBool::new(false);
+static RESCUES: AtomicUsize = AtomicUsize::new(0);
+static RESCUE_REPEATS_DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+// The view's own cut end, resolved in every build so the rescue has it when the helper's action is gone. Calling the
+// address goes through whichever `OnEndCutt` hook this build armed, so the crossing is counted like any other.
+def_method_wrapper_fn!(call_on_end_cutt, ON_END_CUTT_ADDR, (), this: *mut Il2CppObject, controller: *mut Il2CppObject);
+
+/// Whether a visit is due its rescue. `view_id` is the view the scene manager is on, `press_ms` when the button was
+/// last pressed on this visit (`-1` before any press), `ended_since_ms` since when the helper's timeline has reported
+/// its end without a break (`-1` while it does not), `end_crossings` how many times `OnEndCutt` crossed on this visit
+/// and `rescued` whether this visit was already rescued.
+pub(crate) fn park_rescue_due(view_id: i32, press_ms: i64, ended_since_ms: i64, now_ms: i64, end_crossings: usize, rescued: bool) -> bool {
+    !rescued
+        && end_crossings == 0
+        && view_id == SUCCESSION_EVENT_VIEW
+        && press_ms >= 0
+        && ended_since_ms >= 0
+        && now_ms - press_ms >= PARK_RESCUE_AFTER_PRESS_MS
+        && now_ms - ended_since_ms >= PARK_RESCUE_ENDED_MS
+}
+
+/// Whether an `OnEndCutt` crossing goes through. Only a visit this build rescued refuses one, and only a crossing after
+/// the first: the rescue's own crossing is the first, and a late cut end from the game would send the inheritance
+/// request a second time.
+pub(crate) fn end_cutt_admitted(rescued: bool, crossings_before: usize) -> bool {
+    !(rescued && crossings_before >= 1)
+}
+
+fn begin_visit(this: *mut Il2CppObject) {
+    VISIT_VIEW.store(this as usize, Ordering::Relaxed);
+    VISIT_PRESS_MS.store(-1, Ordering::Relaxed);
+    VISIT_ENDED_SINCE_MS.store(-1, Ordering::Relaxed);
+    VISIT_END_CROSSINGS.store(0, Ordering::Relaxed);
+    VISIT_LAST_UPDATE_MS.store(-1, Ordering::Relaxed);
+    VISIT_SILENCE_REPORTED.store(false, Ordering::Relaxed);
+    VISIT_RESCUED.store(false, Ordering::Release);
+}
+
+/// Said once per visit from the timeline's own per frame door, which runs in builds with the Inspiration skip on: a
+/// visit that looks parked while the view's `UpdateView`, the door the rescue rides, has gone quiet. Run 72 counted
+/// 37 to 40 `UpdateView` frames in about 310 ms of a playing cut (`run log/player20261031-otherpc.log:7603`,
+/// `:9695`), so this is not expected to print; it is here so a park the rescue cannot reach still says why.
+fn note_park_silence(now: i64) {
+    if VISIT_VIEW.load(Ordering::Relaxed) == 0
+        || VISIT_RESCUED.load(Ordering::Acquire)
+        || VISIT_END_CROSSINGS.load(Ordering::Relaxed) > 0
+        || VISIT_SILENCE_REPORTED.load(Ordering::Relaxed)
+    {
+        return;
+    }
+
+    let press = VISIT_PRESS_MS.load(Ordering::Relaxed);
+    let last_update = VISIT_LAST_UPDATE_MS.load(Ordering::Relaxed);
+
+    if press < 0 || now - press < PARK_RESCUE_AFTER_PRESS_MS + PARK_RESCUE_ENDED_MS || (last_update >= 0 && now - last_update < PARK_RESCUE_ENDED_MS) {
+        return;
+    }
+
+    VISIT_SILENCE_REPORTED.store(true, Ordering::Relaxed);
+    warn!(
+        "Inspiration park rescue: view {:#x} was pressed {} ms ago with no OnEndCutt, and its UpdateView last ran {} ms ago, so the rescue that rides it cannot act",
+        VISIT_VIEW.load(Ordering::Relaxed),
+        now - press,
+        if last_update < 0 { -1 } else { now - last_update },
+    );
+}
+
+fn note_visit_press(this: *mut Il2CppObject) {
+    if !this.is_null() && VISIT_VIEW.load(Ordering::Relaxed) == this as usize {
+        VISIT_PRESS_MS.store(now_ms(), Ordering::Relaxed);
+    }
+}
+
+/// Called by both `OnEndCutt` doors, this module's own watch and the inheritance probe's, before the game's body.
+/// Counts the crossing for the visit and says whether it goes through.
+pub(crate) fn admit_end_cutt(this: *mut Il2CppObject) -> bool {
+    if this.is_null() || VISIT_VIEW.load(Ordering::Relaxed) != this as usize {
+        return true;
+    }
+
+    let before = VISIT_END_CROSSINGS.fetch_add(1, Ordering::Relaxed);
+
+    if end_cutt_admitted(VISIT_RESCUED.load(Ordering::Acquire), before) {
+        return true;
+    }
+
+    let dropped = RESCUE_REPEATS_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    warn!("Inspiration park rescue: dropped the game's own OnEndCutt on {this:p} ({dropped} so far), it arrived after this build's rescue already ran the cut end");
+
+    false
+}
+
+// Reached from the view's own per frame door, after the game's own `UpdateView` body has run for this frame.
+fn watch_park(this: *mut Il2CppObject) {
+    if this.is_null() || VISIT_VIEW.load(Ordering::Relaxed) != this as usize {
+        return;
+    }
+
+    VISIT_LAST_UPDATE_MS.store(now_ms(), Ordering::Relaxed);
+
+    let press = VISIT_PRESS_MS.load(Ordering::Relaxed);
+
+    if press < 0 || VISIT_RESCUED.load(Ordering::Acquire) || VISIT_END_CROSSINGS.load(Ordering::Relaxed) > 0 {
+        return;
+    }
+
+    let now = now_ms();
+    let side = TrainingCuttProbe::succession_end_side(this);
+    let watched = if side.end_timeline.is_null() { side.first_timeline } else { side.end_timeline };
+
+    if TrainingCuttProbe::timeline_reports_ended(watched) != Some(true) {
+        VISIT_ENDED_SINCE_MS.store(-1, Ordering::Relaxed);
+        return;
+    }
+
+    let ended_since = match VISIT_ENDED_SINCE_MS.load(Ordering::Relaxed) {
+        -1 => {
+            VISIT_ENDED_SINCE_MS.store(now, Ordering::Relaxed);
+            now
+        }
+        since => since,
+    };
+
+    if !park_rescue_due(SceneManager::requested_view_id(), press, ended_since, now, 0, false) {
+        return;
+    }
+
+    // The rescue reads "no OnEndCutt" off a count, so it only acts while a door that counts is armed. Without one
+    // a healthy visit would look parked.
+    if !end_door_counting() {
+        VISIT_RESCUED.store(true, Ordering::Release);
+
+        if !BLIND_REPORTED.swap(true, Ordering::AcqRel) {
+            warn!("Inspiration park rescue: view {this:p} looks parked, but no OnEndCutt door is armed to count the game's own cut end, so this build leaves the screen alone");
+        }
+
+        return;
+    }
+
+    rescue_park(this, side, now - press, now - ended_since);
+}
+
+static BLIND_REPORTED: AtomicBool = AtomicBool::new(false);
+
+fn end_door_counting() -> bool {
+    let interceptor = &Hachimi::instance().interceptor;
+
+    interceptor.is_hooked(SuccessionEvent_OnEndCuttWatch as usize) || interceptor.is_hooked(InheritFlowProbe::end_cutt_door())
+}
+
+/// The method an end action delegate runs, as the client names it, for the rescue line.
+fn delegate_method_name(action: *mut Il2CppObject) -> &'static str {
+    if action.is_null() {
+        return "none";
+    }
+
+    unsafe {
+        let method = (*(action as *mut Il2CppDelegate)).method;
+        let name = if method.is_null() { ::std::ptr::null() } else { (*method).name };
+
+        if name.is_null() {
+            return "unnamed";
+        }
+
+        std::ffi::CStr::from_ptr(name).to_str().unwrap_or("unnamed")
+    }
+}
+
+/// Runs `action` the way `action.Invoke(timeline)` does in the client, through the delegate class's own `Invoke`, so a
+/// lambda or a multicast action runs exactly as the client wired it. A managed exception is caught by the runtime and
+/// reported rather than thrown across this door.
+fn invoke_end_action(action: *mut Il2CppObject, timeline: *mut Il2CppObject) -> Result<(), &'static str> {
+    let class = il2cpp_object_get_class(action);
+
+    if class.is_null() {
+        return Err("the action has no class");
+    }
+
+    let invoke = il2cpp_class_get_method_from_name(class, c"Invoke".as_ptr(), 1);
+
+    if invoke.is_null() {
+        return Err("the action's class has no Invoke/1");
+    }
+
+    let mut args: [*mut ::std::os::raw::c_void; 1] = [timeline as *mut ::std::os::raw::c_void];
+    let mut exc: *mut Il2CppException = ::std::ptr::null_mut();
+    il2cpp_runtime_invoke(invoke, action as *mut ::std::os::raw::c_void, args.as_mut_ptr(), &mut exc);
+
+    if exc.is_null() { Ok(()) } else { Err("the action threw") }
+}
+
+fn rescue_park(this: *mut Il2CppObject, side: SuccessionEndSide, since_press_ms: i64, ended_ms: i64) {
+    VISIT_RESCUED.store(true, Ordering::Release);
+
+    let rescue = RESCUES.fetch_add(1, Ordering::Relaxed) + 1;
+    let helpers = TrainingCuttProbe::succession_helper_summary(this);
+
+    warn!(
+        "Inspiration park rescue {rescue}: view {this:p} pressed {since_press_ms} ms ago, its cut-in reports ended for {ended_ms} ms and OnEndCutt never crossed; {helpers}",
+    );
+
+    let how = if !side.end_action.is_null() && !side.end_timeline.is_null() {
+        let target = unsafe { (*(side.end_action as *mut Il2CppDelegate)).target };
+        let bound = if ::std::ptr::eq(target, this) { "bound to this view" } else { "bound elsewhere" };
+
+        match invoke_end_action(side.end_action, side.end_timeline) {
+            Ok(()) => format!(
+                "ran helper {}'s own OnEndAction ({}, {bound}) with its timeline {:#x}",
+                side.end_index,
+                delegate_method_name(side.end_action),
+                side.end_timeline as usize,
+            ),
+            Err(why) => format!("helper {}'s own OnEndAction did not run: {why}", side.end_index),
+        }
+    }
+    else if !side.first_timeline.is_null() && unsafe { ON_END_CUTT_ADDR } != 0 {
+        call_on_end_cutt(this, side.first_timeline);
+        format!("no helper carried an end action, so ran the view's own OnEndCutt with timeline {:#x}", side.first_timeline as usize)
+    }
+    else {
+        "no helper carried an end action or a timeline, so nothing was run and the screen stays the player's".to_owned()
+    };
+
+    let crossed = VISIT_END_CROSSINGS.load(Ordering::Relaxed);
+
+    warn!(
+        "Inspiration park rescue {rescue}: {how}; OnEndCutt crossed {crossed} time(s) on this visit after it",
+    );
 }
 
 // The game set the button up: arm this instance for a click it has not had yet, on the count of crossings the door
@@ -274,6 +544,11 @@ def_detour! {
 
         get_orig_fn!(SuccessionEvent_SetupSuccessionButton, SuccessionVoidFn)(this);
 
+        // The park rescue's visit opens here whatever the lever says: the park happens with it off too.
+        if !this.is_null() {
+            begin_visit(this);
+        }
+
         // Armed after the game's own wiring ran, so the listeners the game added are in place before anything is
         // asked of them.
         if AnimationSpeed::skip_inspiration_cut() && !this.is_null() {
@@ -290,6 +565,7 @@ def_detour! {
             // The click closes the probe's press leg and opens the one that runs to the teardown, for a player's
         // click and for this build's press alike; the lines this module prints name which was which.
         InheritFlowProbe::note_succession_button_click();
+        note_visit_press(this);
 
         // The press this build made comes back through here, and the original is the handler that press is for,
         // so both paths call it and only the bookkeeping differs.
@@ -331,6 +607,9 @@ def_detour! {
         }
 
         get_orig_fn!(SuccessionEvent_UpdateView, SuccessionVoidFn)(this);
+
+        // After the game's own frame, so a cut end the client runs this frame is counted before the rescue looks.
+        watch_park(this);
     }
     bail {
                 get_orig_fn!(SuccessionEvent_UpdateView, SuccessionVoidFn)(this)
@@ -350,15 +629,14 @@ pub fn init(umamusume: *const Il2CppImage) {
 
     unsafe { ON_CLICK_ADDR = on_click_addr };
 
+    // The view's own cut end, resolved in every build because the park rescue may have to call it.
+    let on_end_cutt_addr = unsafe { AnimationSpeed::resolve_method(class, "OnEndCutt", ONE_INFO, VOID) };
+    unsafe { ON_END_CUTT_ADDR = on_end_cutt_addr };
+
     // The cut end, watched from here in the build where `InheritFlowProbe` arms no doors at all. Which side watches it
     // is decided by the same setting that probe keys its own arming on, so one address ever carries one hook.
     let watch_end_here = !Hachimi::instance().config.load().debug_mode;
-    let end_addr = if watch_end_here {
-        unsafe { AnimationSpeed::resolve_method(class, "OnEndCutt", ONE_INFO, VOID) }
-    }
-    else {
-        0
-    };
+    let end_addr = if watch_end_here { on_end_cutt_addr } else { 0 };
 
     let mut missing: Vec<&str> = Vec::new();
     let mut installed = 0usize;
@@ -409,6 +687,12 @@ pub fn init(umamusume: *const Il2CppImage) {
         PRESS_SETTLE_MS,
         PRESS_SETTLE_FRAMES,
     );
+    info!(
+        "Inspiration park rescue: armed in every build on UpdateView, runs the cut-in helper's own OnEndAction when the press is {} ms old, its timeline has reported ended for {} ms and OnEndCutt never crossed; OnEndCutt {}",
+        PARK_RESCUE_AFTER_PRESS_MS,
+        PARK_RESCUE_ENDED_MS,
+        if on_end_cutt_addr != 0 { "resolved" } else { "not resolved" },
+    );
 
     if !missing.is_empty() {
         warn!("Inspiration auto click: not armed on {}", missing.join(", "));
@@ -444,6 +728,38 @@ mod tests {
         assert!(succession_cut_over(0, 1), "the game reached its own cut end after arming the button");
         assert!(succession_cut_over(3, 4), "and a screen ending a later cut counts the same way");
         assert!(!succession_cut_over(4, 4), "an end that went by before the arm belongs to an earlier cut");
+    }
+
+    // The 2026-12-10 park: press at 48.774, both timelines ended at 50.385 or earlier, no OnEndCutt, soft reset at
+    // 58.888. Healthy visits of the same session crossed OnEndCutt 1,295 to 1,300 ms after the press.
+    #[test]
+    fn the_rescue_waits_out_a_healthy_cut_end_and_acts_on_a_park() {
+        let press = 48_774;
+        let ended = 50_385;
+
+        assert!(!park_rescue_due(1501, press, ended, press + 1_300, 1, false), "a visit whose OnEndCutt crossed is left alone");
+        assert!(!park_rescue_due(1501, press, press + 1_270, press + PARK_RESCUE_AFTER_PRESS_MS - 1, 0, false), "inside the press window, though ended long enough");
+        assert!(!park_rescue_due(1501, press, ended, ended + PARK_RESCUE_ENDED_MS - 1, 0, false), "the timeline has not been ended long enough");
+        assert!(park_rescue_due(1501, press, ended, ended + PARK_RESCUE_ENDED_MS, 0, false), "the park, 2.6 s after the press");
+        assert!(park_rescue_due(1501, press, ended, 58_000, 0, false), "and still before the player's reset");
+        assert!(!park_rescue_due(1501, press, ended, 58_000, 0, true), "a visit is rescued once");
+        assert!(!park_rescue_due(1501, -1, ended, 58_000, 0, false), "no press, no rescue: the button is still the player's");
+        assert!(!park_rescue_due(1501, press, -1, 58_000, 0, false), "a timeline that does not report its end is not parked");
+        assert!(!park_rescue_due(1101, press, ended, 58_000, 0, false), "the scene already left the Succession view");
+    }
+
+    #[test]
+    fn the_rescue_admits_its_own_cut_end_and_drops_a_late_second_one() {
+        assert!(end_cutt_admitted(false, 0), "the game's own cut end on a healthy visit");
+        assert!(end_cutt_admitted(false, 1), "nothing is dropped on a visit this build never rescued");
+        assert!(end_cutt_admitted(true, 0), "the rescue's own crossing");
+        assert!(!end_cutt_admitted(true, 1), "a game cut end after the rescue would send the request twice");
+    }
+
+    #[test]
+    fn the_rescue_window_sits_between_a_healthy_cut_end_and_the_recorded_resets() {
+        assert!(PARK_RESCUE_AFTER_PRESS_MS > 1_300 + PARK_RESCUE_ENDED_MS / 2, "clear of the 1.30 s healthy cut end");
+        assert!(PARK_RESCUE_AFTER_PRESS_MS + PARK_RESCUE_ENDED_MS < 5_000, "ahead of the earliest recorded reset, 5 s after the press");
     }
 
     #[test]

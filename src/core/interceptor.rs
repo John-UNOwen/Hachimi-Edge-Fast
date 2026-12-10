@@ -771,6 +771,12 @@ impl Interceptor {
     /// shipped behaviour either; it is the state a fallback could create if it trusted the wrong
     /// witness. The window *inside* a take-down - target armed, entry gone, backend half not finished
     /// - is the one state that may not be answered with the target, and it still answers 0.
+    /// Whether the detour at `hook_addr` is armed right now. Read only; for mod code that has to know a door is really
+    /// counting before it acts on the count (the Succession park rescue).
+    pub fn is_hooked(&self, hook_addr: usize) -> bool {
+        shared_lock(&self.hook_map).contains_key(&hook_addr)
+    }
+
     pub fn get_trampoline_addr(&self, hook_addr: usize) -> usize {
         if let Some(hook) = shared_lock(&self.hook_map).get(&hook_addr) {
             return hook.trampoline_addr;

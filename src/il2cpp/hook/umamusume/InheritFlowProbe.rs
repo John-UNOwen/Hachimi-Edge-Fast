@@ -7,6 +7,7 @@ use crate::{
         hook::umamusume::{
             AnimationSpeed,
             ProbeSuite,
+            SingleModeSuccessionEventViewController,
             TrainingCuttProbe::{class_for_label, report_due, bit, CutProbe, REPORT_INTERVAL_SECS},
         },
         types::*,
@@ -297,9 +298,19 @@ def_detour! {
 }
 
 type OnEndCuttFn = extern "C" fn(this: *mut Il2CppObject, controller: *mut Il2CppObject);
+
+/// This probe's `OnEndCutt` detour, so the park rescue can ask the interceptor whether it is armed.
+pub(crate) fn end_cutt_door() -> usize {
+    SuccessionEvent_OnEndCutt as usize
+}
+
 def_detour! {
     SuccessionEvent_OnEndCutt(this: *mut Il2CppObject, controller: *mut Il2CppObject) {
-            END_CUTT.count();
+            if !SingleModeSuccessionEventViewController::admit_end_cutt(this) {
+            return;
+        }
+
+        END_CUTT.count();
         let now = ProbeSuite::now_us();
         close_leg(&CUT_OPEN_US, &CUT_LEG, now);
         open_leg(&TAIL_OPEN_US, now);

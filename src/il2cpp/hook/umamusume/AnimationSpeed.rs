@@ -2159,6 +2159,17 @@ pub(crate) fn inspiration_state_allows_ask(ended: bool, paused: bool) -> bool {
     !ended && !paused
 }
 
+/// How close below the beat a playhead may sit and still be asked. The beat is where the client pauses this cut and
+/// the census reads it back as 1.967 (2026-12-10 session, visit 5), so a playhead standing on it is already there.
+pub(crate) const INSPIRATION_BEAT_TOLERANCE_SEC: f32 = 0.001;
+
+/// Whether the beat the ask jumps to is still in front of a playhead reading `current_sec`. An ask behind the
+/// playhead cannot move it forward, and every post-press re-ask in the 2026-12-10 session was that ask. A client
+/// that gave no `get_CurrentTime` door reads 0.0 through its wrapper, which keeps the ask as it was before.
+pub(crate) fn inspiration_beat_ahead(current_sec: f32) -> bool {
+    current_sec < INSPIRATION_SKIP_TIME_SEC - INSPIRATION_BEAT_TOLERANCE_SEC
+}
+
 /// How long a re-ask waits after the ask before it. 1,000 ms is chosen, not measured: the same player session
 /// closed its cut-in 74 ms to 1,800 ms after the first ask in the six visits that closed, and left the two that
 /// never closed pinned for 2,000 to 5,000 ms of watched wall time, so an interval in this range separates a cut
@@ -4066,6 +4077,18 @@ mod tests {
         assert!(!inspiration_skip_due(1101, 1_000, 5_000, false), "a training screen cut-in is not an Inspiration cut-in");
         assert!(!inspiration_skip_due(1200, 1_000, 5_000, false), "a story event cut-in is the game's own to skip");
         assert!(!inspiration_skip_due(1501, -1, 5_000, false), "a timeline never seen was asked");
+    }
+
+    #[test]
+    fn the_inspiration_ask_is_never_handed_a_beat_behind_the_playhead() {
+        // The 2026-12-10 session: the first asks went out at -0.033 to about 0.2 s of a 3.240 s cut, and every
+        // post-press re-ask went out with the playhead at 2.472 to 2.832 s.
+        assert!(inspiration_beat_ahead(-0.033), "a cut that has just started still has the beat in front of it");
+        assert!(inspiration_beat_ahead(0.2));
+        assert!(!inspiration_beat_ahead(INSPIRATION_SKIP_TIME_SEC), "a playhead standing on the beat is already there");
+        assert!(!inspiration_beat_ahead(2.472), "a playhead the press already moved past the beat");
+        assert!(!inspiration_beat_ahead(3.267), "a finished cut");
+        assert!(inspiration_beat_ahead(0.0), "a client with no get_CurrentTime door keeps the ask it always had");
     }
 
     #[test]

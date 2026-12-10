@@ -2622,6 +2622,8 @@ static INSPIRATION_SLOT_ESCALATED: [AtomicBool; INSPIRATION_SLOTS] = [const { At
 // a timeline this build chose to leave alone.
 static INSPIRATION_REASKS: AtomicUsize = AtomicUsize::new(0);
 static INSPIRATION_ASKS_REFUSED: AtomicUsize = AtomicUsize::new(0);
+// Asks not made because the playhead had already passed the beat the ask points at.
+static INSPIRATION_ASKS_PAST_BEAT: AtomicUsize = AtomicUsize::new(0);
 
 // What each Inspiration family prints, and the totals line that stays no matter how many of them there were. The
 // shared `PROBE_DETAIL_LIMIT` of 8 is written for a door the game polls every frame. An ask, a re-ask and a refusal are
@@ -2869,6 +2871,29 @@ fn pump_inspiration_cut(this: *mut Il2CppObject) {
                 this as usize,
                 now - seen,
                 INSPIRATION_REFUSAL_HOLD_MS,
+            );
+        }
+
+        return;
+    }
+
+    // The ask is a jump to the beat. A playhead already past it has nothing left for this door to do, so the cut is
+    // left to finish on its own clock. In the 2026-12-10 session every post-press re-ask went out with the census
+    // reading the playhead at 2.472 to 2.832 s under 0.3 s earlier. The ask is still recorded, so the budget winds down.
+    let current = stall_get_current_time(this);
+
+    if !AnimationSpeed::inspiration_beat_ahead(current) {
+        mark_inspiration_ask(slot, first_ask, now);
+        INSPIRATION_INSIDE_DOOR.store(false, atomic::Ordering::Release);
+
+        let past = INSPIRATION_ASKS_PAST_BEAT.fetch_add(1, atomic::Ordering::Relaxed) + 1;
+
+        if inspiration_line_due(past) {
+            info!(
+                "Inspiration ask {past} not made: cut-in timeline {:#x} on view {view} is at {current:.3}, past the beat at {}, {} ms after its first tick",
+                this as usize,
+                AnimationSpeed::INSPIRATION_SKIP_TIME_SEC,
+                now - seen,
             );
         }
 
@@ -3207,6 +3232,128 @@ fn inspiration_view_read(this: *mut Il2CppObject, view: i32) {
             "Inspiration view read helper {index} {name}: status {status}, initialized {initialized}, timeline {timeline_addr:#x} ({which}), {end}",
         );
     }
+}
+
+/// The cut end a Succession screen is waiting on, read from the screen's own helper array on a frame the screen
+/// handed us. `end_*` is the helper that carries the client's own `OnEndAction`, with the timeline it holds; the
+/// view wires that action on one helper only (`Inspiration view read helper 0 ... end action wired` against
+/// `helper 1 ... no end action wired`, 2026-12-10 session `:13600`, `:13601`). `first_timeline` is the first
+/// timeline any helper holds, kept for a screen whose action is gone. Field reads and class checks only, no
+/// allocation, so the rescue can take it once a frame on the few seconds it watches.
+#[derive(Clone, Copy)]
+pub(crate) struct SuccessionEndSide {
+    pub(crate) end_index: usize,
+    pub(crate) end_timeline: *mut Il2CppObject,
+    pub(crate) end_action: *mut Il2CppObject,
+    pub(crate) first_timeline: *mut Il2CppObject,
+}
+
+pub(crate) fn succession_end_side(view: *mut Il2CppObject) -> SuccessionEndSide {
+    let mut side = SuccessionEndSide {
+        end_index: 0,
+        end_timeline: ::std::ptr::null_mut(),
+        end_action: ::std::ptr::null_mut(),
+        first_timeline: ::std::ptr::null_mut(),
+    };
+
+    if view.is_null() {
+        return side;
+    }
+
+    let helpers = Array::<*mut Il2CppObject>::from(succession_helper_array(view));
+    let elements = unsafe { helpers.as_slice() };
+
+    for (index, element) in elements.iter().take(INSPIRATION_HELPER_READ_MAX).enumerate() {
+        let helper = *element;
+
+        if !object_is_of_resolved_class(helper) {
+            continue;
+        }
+
+        let timeline = helper_timeline_controller(helper);
+
+        if timeline.is_null() {
+            continue;
+        }
+
+        if side.first_timeline.is_null() {
+            side.first_timeline = timeline;
+        }
+
+        let action = helper_on_end_action(helper);
+
+        if side.end_action.is_null() && !action.is_null() {
+            side.end_index = index;
+            side.end_timeline = timeline;
+            side.end_action = action;
+        }
+    }
+
+    side
+}
+
+/// Whether a timeline the screen handed us this frame says its cut has played out. `None` when this client gave
+/// no `IsEnd` door to ask, which the rescue treats as "cannot tell" and never as ended.
+pub(crate) fn timeline_reports_ended(timeline: *mut Il2CppObject) -> Option<bool> {
+    if timeline.is_null() || unsafe { STALL_GET_IS_END_ADDR } == 0 {
+        return None;
+    }
+
+    Some(stall_get_is_end(timeline))
+}
+
+/// One line naming every helper the Succession screen holds, for the rescue's own report. Built once per rescue,
+/// never per frame.
+pub(crate) fn succession_helper_summary(view: *mut Il2CppObject) -> String {
+    if view.is_null() {
+        return "no view".to_owned();
+    }
+
+    let helpers = Array::<*mut Il2CppObject>::from(succession_helper_array(view));
+    let elements = unsafe { helpers.as_slice() };
+    let mut out = String::new();
+
+    for (index, element) in elements.iter().take(INSPIRATION_HELPER_READ_MAX).enumerate() {
+        let helper = *element;
+
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+
+        if helper.is_null() {
+            let _ = write!(out, "helper {index} none");
+            continue;
+        }
+
+        if !object_is_of_resolved_class(helper) {
+            let _ = write!(out, "helper {index} {} left unread", object_class_name(helper));
+            continue;
+        }
+
+        let timeline = helper_timeline_controller(helper);
+        let ended = match timeline_reports_ended(timeline) {
+            Some(true) => "ended",
+            Some(false) => "not ended",
+            None => "end unknown",
+        };
+        let current = if timeline.is_null() { 0.0 } else { stall_get_current_time(timeline) };
+
+        let _ = write!(
+            out,
+            "helper {index} {} status {} initialized {} timeline {:#x} at {current:.3} {ended}, {}",
+            object_class_name(helper),
+            helper_status(helper),
+            helper_is_initialized(helper),
+            timeline as usize,
+            if helper_on_end_action(helper).is_null() { "no end action" } else { "end action wired" },
+        );
+    }
+
+    if out.is_empty() {
+        out.push_str("no helpers");
+    }
+
+    out
 }
 
 // The ladder, run after the game's own `UpdateSpeed` has returned so a step that puts the run down cannot strand the
