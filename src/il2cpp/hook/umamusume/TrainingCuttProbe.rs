@@ -840,6 +840,11 @@ static RUN_TAP_REQUESTED_MS: AtomicI64 = AtomicI64::new(-1);
 static RUN_CLOSED_MS: AtomicI64 = AtomicI64::new(-1);
 static TAP_WAIT_RUNS: AtomicUsize = AtomicUsize::new(0);
 static TAP_WAIT_MS_TOTAL: AtomicI64 = AtomicI64::new(0);
+// The saved High Speed setting the client would read when the cut asked for its tap. The client
+// ends that wait on a positive value, so the totals split the waits by the branch it would take.
+static RUN_TAP_SAVED_SETTING: AtomicI32 = AtomicI32::new(i32::MIN);
+static TAP_WAIT_BY_SETTING_RUNS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static TAP_WAIT_BY_SETTING_MS: [AtomicI64; 2] = [const { AtomicI64::new(0) }; 2];
 static TAP_WAIT_BUCKET_RUNS: [AtomicUsize; BUCKET_COUNT] = [const { AtomicUsize::new(0) }; BUCKET_COUNT];
 static TAP_WAIT_BUCKET_MS: [AtomicI64; BUCKET_COUNT] = [const { AtomicI64::new(0) }; BUCKET_COUNT];
 static CUT_GAP_RUNS: AtomicUsize = AtomicUsize::new(0);
@@ -2027,6 +2032,12 @@ fn close_cut_run() {
     let runs = RUNS_CLOSED.fetch_add(1, atomic::Ordering::Relaxed) + 1;
     let peak_ms = peak_milliseconds(peak);
     let tap_ms = span_from(RUN_TAP_REQUESTED_MS.swap(-1, atomic::Ordering::Relaxed), now);
+    let tap_saved = RUN_TAP_SAVED_SETTING.swap(i32::MIN, atomic::Ordering::Relaxed);
+
+    // A wait coroutine that never reported its state is dropped with its run, so a stale object is
+    // never read from the next run's tick.
+    TAP_WAIT_ENUM.store(0, atomic::Ordering::Relaxed);
+    TAP_WAIT_OPEN_MS.store(-1, atomic::Ordering::Relaxed);
 
     RUN_WALL_MS_TOTAL.fetch_add(run_ms, atomic::Ordering::Relaxed);
     RUN_PEAK_MS_TOTAL.fetch_add(peak_ms, atomic::Ordering::Relaxed);
@@ -2044,6 +2055,12 @@ fn close_cut_run() {
     if let Some(waited) = tap_ms {
         TAP_WAIT_RUNS.fetch_add(1, atomic::Ordering::Relaxed);
         TAP_WAIT_MS_TOTAL.fetch_add(waited, atomic::Ordering::Relaxed);
+
+        if tap_saved >= 0 {
+            let bucket = usize::from(tap_saved > 0);
+            TAP_WAIT_BY_SETTING_RUNS[bucket].fetch_add(1, atomic::Ordering::Relaxed);
+            TAP_WAIT_BY_SETTING_MS[bucket].fetch_add(waited, atomic::Ordering::Relaxed);
+        }
         TAP_WAIT_BUCKET_RUNS[closed_bucket].fetch_add(1, atomic::Ordering::Relaxed);
         TAP_WAIT_BUCKET_MS[closed_bucket].fetch_add(waited, atomic::Ordering::Relaxed);
     }
@@ -2501,6 +2518,7 @@ def_detour! {
         pump_inspiration_cut(this);
 
         get_orig_fn!(CuttTimeline_UpdateSpeed, CuttUpdateSpeedFn)(this);
+        poll_tap_wait_end();
 
         // The attempt ladder runs after the game's own step, so a door that puts the cut down cannot strand the call
         // this door stands inside. It exits on one atomic at neutral settings and on the same view gate the ask uses.
@@ -3639,6 +3657,48 @@ def_detour! {
     }
 }
 
+// Where the tap wait itself ends. `WaitTapAsync` hands back the coroutine the client runs, and the
+// compiler keeps its state in `<>1__state`: 1 while it waits, -1 once it is done. Reading that field
+// from the cut's frame tick says how long the client really waited for the tap, apart from the cut
+// tail the close door charges. The class comes from the enumerator, so no generated name is resolved.
+def_field_value_accessors!(get tap_wait_state, TAP_WAIT_STATE_FIELD, i32);
+static TAP_WAIT_ENUM: AtomicUsize = AtomicUsize::new(0);
+static TAP_WAIT_OPEN_MS: AtomicI64 = AtomicI64::new(-1);
+static TAP_WAIT_ENDED_RUNS: AtomicUsize = AtomicUsize::new(0);
+static TAP_WAIT_ENDED_MS_TOTAL: AtomicI64 = AtomicI64::new(0);
+static TAP_WAIT_ENDED_WORST_MS: AtomicI64 = AtomicI64::new(0);
+static TAP_WAIT_END_LOGS: AtomicUsize = AtomicUsize::new(0);
+
+fn poll_tap_wait_end() {
+    let enum_ptr = TAP_WAIT_ENUM.load(atomic::Ordering::Relaxed);
+    if enum_ptr == 0 {
+        return;
+    }
+
+    let open = TAP_WAIT_OPEN_MS.load(atomic::Ordering::Relaxed);
+    if open < 0 || tap_wait_state(enum_ptr as *mut Il2CppObject) != -1 {
+        return;
+    }
+
+    TAP_WAIT_ENUM.store(0, atomic::Ordering::Relaxed);
+    TAP_WAIT_OPEN_MS.store(-1, atomic::Ordering::Relaxed);
+
+    let now = elapsed_ms();
+    if let Some(waited) = span_from(open, now) {
+        TAP_WAIT_ENDED_RUNS.fetch_add(1, atomic::Ordering::Relaxed);
+        TAP_WAIT_ENDED_MS_TOTAL.fetch_add(waited, atomic::Ordering::Relaxed);
+        TAP_WAIT_ENDED_WORST_MS.fetch_max(waited, atomic::Ordering::Relaxed);
+
+        let logs = TAP_WAIT_END_LOGS.fetch_add(1, atomic::Ordering::Relaxed);
+        if logs < PROBE_DETAIL_LIMIT {
+            debug!(
+                "Cutt probe tap wait coroutine ended after {waited} ms, saved setting at the ask {}",
+                RUN_TAP_SAVED_SETTING.load(atomic::Ordering::Relaxed)
+            );
+        }
+    }
+}
+
 // `WaitTapAsync/0 -> class<System.Collections.IEnumerator>()` and `FadeOutResultFlash/0 -> void()` are
 // the two ends of the cut that already have a dumped signature. The coroutine object is handed back
 // untouched.
@@ -3654,6 +3714,12 @@ def_detour! {
         if RUN_OPENED_MS.load(atomic::Ordering::Relaxed) >= 0 {
             let now = elapsed_ms();
 
+            // The value the client's own tap wait branch reads. The wrapper goes through the lever's
+            // hook, so this is the value the game sees, not the raw save.
+            if RUN_TAP_SAVED_SETTING.load(atomic::Ordering::Relaxed) == i32::MIN && now >= 0 {
+                RUN_TAP_SAVED_SETTING.store(super::HighSpeedSetting::GetSavedHighSpeedSetting(), atomic::Ordering::Relaxed);
+            }
+
             if now >= 0 && RUN_TAP_REQUESTED_MS.swap(now, atomic::Ordering::Relaxed) < 0 {
                 if let Some(played_ms) = span_from(RUN_OPENED_MS.load(atomic::Ordering::Relaxed), now) {
                     WALL_OPEN_TO_TAP_RUNS.fetch_add(1, atomic::Ordering::Relaxed);
@@ -3663,7 +3729,25 @@ def_detour! {
             }
         }
 
-        get_orig_fn!(TrainingCutt_WaitTapAsync, WaitTapAsyncFn)(this)
+        let wait = get_orig_fn!(TrainingCutt_WaitTapAsync, WaitTapAsyncFn)(this);
+
+        if !wait.is_null() && RUN_OPENED_MS.load(atomic::Ordering::Relaxed) >= 0 {
+            unsafe {
+                if TAP_WAIT_STATE_FIELD.is_null() {
+                    let klass = il2cpp_object_get_class(wait);
+                    if !klass.is_null() {
+                        TAP_WAIT_STATE_FIELD = get_field_from_name(klass, c"<>1__state");
+                    }
+                }
+
+                if !TAP_WAIT_STATE_FIELD.is_null() {
+                    TAP_WAIT_ENUM.store(wait as usize, atomic::Ordering::Relaxed);
+                    TAP_WAIT_OPEN_MS.store(elapsed_ms(), atomic::Ordering::Relaxed);
+                }
+            }
+        }
+
+        wait
     }
 }
 
@@ -6133,6 +6217,23 @@ pub fn report_if_due() {
         PLATE_STEP_WORST_MS.load(atomic::Ordering::Relaxed)
     );
 
+    let below_runs = TAP_WAIT_BY_SETTING_RUNS[0].load(atomic::Ordering::Relaxed);
+    let above_runs = TAP_WAIT_BY_SETTING_RUNS[1].load(atomic::Ordering::Relaxed);
+
+    info!(
+        "Cutt probe tap waits by saved high speed at the ask: below 1 runs {below_runs} mean {:.1} ms, above 0 runs {above_runs} mean {:.1} ms",
+        mean_of(TAP_WAIT_BY_SETTING_MS[0].load(atomic::Ordering::Relaxed), below_runs),
+        mean_of(TAP_WAIT_BY_SETTING_MS[1].load(atomic::Ordering::Relaxed), above_runs)
+    );
+
+    let wait_ends = TAP_WAIT_ENDED_RUNS.load(atomic::Ordering::Relaxed);
+
+    info!(
+        "Cutt probe tap wait coroutine: {wait_ends} ended mean {:.1} ms worst {} ms",
+        mean_of(TAP_WAIT_ENDED_MS_TOTAL.load(atomic::Ordering::Relaxed), wait_ends),
+        TAP_WAIT_ENDED_WORST_MS.load(atomic::Ordering::Relaxed)
+    );
+
     // The gap and the wall above, split at the doors inside them. This is the line that says whether the
     // next lever should aim at the plate list, at what the game does after the plate list, or at the cut
     // itself, and it costs no hook because all three marks come from doors the probe already stands on.
@@ -8408,3 +8509,4 @@ mod tests {
         assert!(AnimationSpeed::inspiration_state_allows_ask(false, false), "a timeline that is ticking and not paused is the only one the ladder pushes");
     }
 }
+

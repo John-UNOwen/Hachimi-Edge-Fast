@@ -111,6 +111,9 @@ mod SingleModeSkillProbe;
 pub(crate) mod CareerDataDump;
 // The career Grand Live's own doors, and the visit clock over the two screens it is played on.
 mod ScenarioLiveProbe;
+// The Grandmasters scenario's own animation flow and the client's Super High Speed Skip
+// members, both measured before a duration lever is written on either.
+mod SingleModeVenusProbe;
 mod LowResolutionCamera;
 
 #[cfg(target_os = "windows")]
@@ -443,4 +446,7 @@ pub fn init() {
     // views 1620 and 1621 that says what those doors and the story timeline's waits were doing while the
     // screen held. Nothing in it presses the concert's own skip.
     ScenarioLiveProbe::init(image);
+    // Observe only, and after every module above that resolves a class it times: the Grandmasters
+    // scenario's fragment and wisdom doors, and the client's own Super High Speed Skip members.
+    SingleModeVenusProbe::init(image);
 }
