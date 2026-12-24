@@ -13,7 +13,7 @@ import re
 import sys
 from datetime import datetime, timedelta
 
-TS = re.compile(r"^(\d{4}-\d\d-\d\dT[\d:.]+)Z \[(\w+)\](?: \(\d+\))? (.+?): (.*)$")
+TS = re.compile(r"^(\d{4}-\d\d-\d\dT[\d:.]+)Z \[(\w+)\](?: \(\d+\))? (?:(\S*::\S*): )?(.*)$")
 WATCHDOG = re.compile(r"Stall watchdog: view (\d+) stood (\d+) s, (\d+) of (\d+) doors")
 VIEW_STEP = re.compile(r"next_view_id = (\d+)")
 CUT_ATTR = re.compile(r"other\(view 1621\)([^|]*)")
@@ -26,7 +26,7 @@ def parse(path):
             match = TS.match(line.rstrip("\n"))
             if match:
                 stamp = datetime.fromisoformat(match.group(1))
-                rows.append((number, stamp, match.group(3).split("::")[-1], match.group(4)))
+                rows.append((number, stamp, (match.group(3) or "").split("::")[-1], match.group(4)))
     return rows
 
 

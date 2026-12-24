@@ -11,7 +11,7 @@ import re
 import sys
 from datetime import datetime
 
-TS = re.compile(r"^(\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d)[\d.]+)Z \[(\w+)\](?: \(\d+\))? (.+?): (.*)$")
+TS = re.compile(r"^(\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d)[\d.]+)Z \[(\w+)\](?: \(\d+\))? (?:(\S*::\S*): )?(.*)$")
 DOOR = re.compile(r"Cutt probe SingleModeSuccessionEventViewController::(\w+)\(([^)]*)\) call (\d+)")
 LEVER = re.compile(r"Inspiration (skip|re-ask|ask|watch|auto click)")
 CENSUS = re.compile(r"Cut-in stall census: view (\d+) controller (0x[0-9a-f]+) seen (\d+) ms, (\d+) UpdateSpeed calls, current time ([-\d.]+), total ([-\d.]+)")
@@ -28,7 +28,7 @@ def main():
         for number, line in enumerate(handle, 1):
             match = TS.match(line.rstrip("\n"))
             if match:
-                rows.append((number, match.group(2), match.group(4), match.group(5)))
+                rows.append((number, match.group(2), match.group(4) or "", match.group(5)))
 
     visit = None
     shown = {}
@@ -49,7 +49,9 @@ def main():
             print("  :%-6s %s  door %-26s call %s" % (number, clock, name, call))
             continue
 
-        if LEVER.search(text) and ("TrainingCuttProbe" in source or "Succession" in source):
+        # A log written by the current logger carries no module on non-error lines, so an empty
+        # source falls back to the message pattern on its own.
+        if LEVER.search(text) and (not source or "TrainingCuttProbe" in source or "Succession" in source):
             print("  :%-6s %s  lever %s" % (number, clock, text[:196]))
             continue
 

@@ -1,5 +1,6 @@
-use simplelog::{ConfigBuilder, LevelFilter, WriteLogger};
 use std::fs::File;
+
+use crate::core::log as core_log;
 
 pub fn init(filter_level: log::LevelFilter, file_logging: bool) {
     // Why file logging fell back, if it was asked for and did not start. Reported once the debug
@@ -9,19 +10,12 @@ pub fn init(filter_level: log::LevelFilter, file_logging: bool) {
     if file_logging {
         let mut path = super::utils::get_game_dir();
         path.push("hachimi.log");
-
         match File::create(&path) {
             Ok(file) => {
-                let config = ConfigBuilder::new()
-                    .set_target_level(LevelFilter::Error)
-                    .add_filter_ignore_str("sqlparser")
-                    .set_time_format_rfc3339()
-                    .build();
-
-                match WriteLogger::init(filter_level, config, file) {
-                    Ok(()) => return,
-                    Err(e) => file_failure = Some(format!("the logger could not be installed: {e}")),
+                if core_log::init_file_logger_with(file, filter_level) {
+                    return;
                 }
+                file_failure = Some("the logger could not be installed".to_string());
             }
             Err(e) => file_failure = Some(format!("{}: {e}", path.display())),
         }

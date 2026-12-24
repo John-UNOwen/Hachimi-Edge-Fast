@@ -752,13 +752,13 @@ impl Hachimi {
                 if let Some(addr) = open_addr {
                     if let Ok(orig) = self.interceptor.hook(addr as usize, sqlite3_open_v2_hook as *const () as usize) {
                         ORIG_SQLITE3_OPEN_V2.store(orig, atomic::Ordering::Release);
-                        info!("Successfully hooked native sqlite3_open_v2 (Windows)");
+                        debug!("Successfully hooked native sqlite3_open_v2 (Windows)");
                     }
                 }
                 if let Some(addr) = key_addr {
                     if let Ok(orig) = self.interceptor.hook(addr as usize, sqlite3_key_hook as *const () as usize) {
                         ORIG_SQLITE3_KEY.store(orig, atomic::Ordering::Release);
-                        info!("Successfully hooked native sqlite3_key (Windows)");
+                        debug!("Successfully hooked native sqlite3_key (Windows)");
                     }
                 }
             }
@@ -778,13 +778,13 @@ impl Hachimi {
                 if !open_addr.is_null() {
                     if let Ok(orig) = self.interceptor.hook(open_addr as usize, sqlite3_open_v2_hook  as *const () as usize) {
                         ORIG_SQLITE3_OPEN_V2.store(orig, atomic::Ordering::Release);
-                        info!("Successfully hooked native sqlite3_open_v2 (Android)");
+                        debug!("Successfully hooked native sqlite3_open_v2 (Android)");
                     }
                 }
                 if !key_addr.is_null() {
                     if let Ok(orig) = self.interceptor.hook(key_addr as usize, sqlite3_key_hook as *const () as usize) {
                         ORIG_SQLITE3_KEY.store(orig, atomic::Ordering::Release);
-                        info!("Successfully hooked native sqlite3_key (Android)");
+                        debug!("Successfully hooked native sqlite3_key (Android)");
                     }
                 }
             }

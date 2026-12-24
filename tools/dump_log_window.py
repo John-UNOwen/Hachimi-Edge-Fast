@@ -10,7 +10,7 @@ are printed, so a stuck screen can be read with its probe noise cut away.
 import re
 import sys
 
-PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.\d+Z \[(?:INFO|DEBUG|WARN|ERROR)\]( \(\d+\))? hachimi::[A-Za-z:]*::")
+PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.\d+Z \[(?:INFO|DEBUG|WARN|ERROR)\]( \(\d+\))?( hachimi::[A-Za-z:]*::)?")
 
 
 def main(argv):
