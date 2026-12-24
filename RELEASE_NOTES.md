@@ -1,50 +1,76 @@
-# v0.33.1-fork.4
+# v0.34.4-fork.1
 
-Two additions, both new since fork.3: the career Grand Live skip lever, and a scrolling screenshot
-button. Neither does anything until you ask.
+The upstream base moved from v0.33.1 to v0.34.4, so this build carries everything upstream added in
+between plus the fork's own work since fork.4. Two new switches, several upstream fixes, and the log
+file changed shape. Nothing new does anything until you switch it on.
 
-## Skip the career Grand Live (`skip_grand_live`, off by default)
+## Two config changes
 
-The measured reason: one career session stood on the Grand Live screen eleven times, 468 s in total,
-and the concert's own skip crossed zero times. The time went on a click the game was ready to take
-and nobody made.
+**Show live slider** (`live_slider`, off). Upstream's playback slider, drawn over the Live scene and
+skipped in photo mode.
 
-With the option on, the lever waits for the live's own controller to exist and for that controller to
-say its button is up (`_isGrandLiveTop`, `_currentPhase` a `PhaseGrandLiveAnimation`, `_canSkipLive`
-and `_isShowedLiveButton` all true), and then clicks its own `OnLiveButtonClicked`, once. It asks
-where the game is asking. The client's own saved skip setting is never written, because that one is
-yours to leave alone.
+**Free camera settings moved.** With upstream's free camera rework they sit at the top level of the
+config instead of under `windows`. A config file written by an older build is read as defaults there,
+so re-pick a saved free camera setup once.
 
-The honest state: two played runs got the click to land (8 of 13 live visits, then 4 of 6), but 2 of
-those 4 pressed visits still never left the live phase and ended on a menu soft reset. This build
-adds what came out of that reading: a clock that times how long the screen stands, counted doors,
-and a park line. It has not been played yet, so the log of your first career with it on is the real
-answer to whether it is fixed.
+## Upstream fixes now in the DLL
 
-## Scrolling screenshot (a menu button, not an option)
+- The crash after the race results screen on Global is fixed.
+- Seeking a replay near the end no longer softlocks. A seek is clamped to the finish time minus half a
+  second.
+- A soft reset clears the race caches, so the Race Stat HUD no longer keeps showing the race you left.
+- `homescreen_bgseason` leaves the home screen alone while a home event is running. That override
+  colliding with a special home screen is what used to break it.
+- Clearing a custom window title restores the game's own title on Global (`Umamusume`) and Taiwan
+  (`賽馬娘Pretty Derby`) instead of `umamusume`.
+- The Config Editor stops discarding edits you have not saved. Saving a keybind, resetting the race
+  HUD's draggable row, or an outside change to the config file now merges only the fields that actually
+  changed outside, instead of overwriting your draft.
+- Dependency security bumps, `serde_json` to 1.0.157 among them.
 
-The menu has a new button under Close menu. It closes the menu, scrolls the screen with real mouse
-wheel notches, captures frames from the frames the game itself presents, stitches the scrolled
-parts into one tall image, and fixes the parts of the screen that do not move (title bars, button
-bars) in once. When it ends it writes `scrollshot_<timestamp>.png` to the game root and puts the
-same image on the clipboard.
+## The log file was rewritten upstream
 
-Press the menu key again during a run to stop early; what was stitched so far is still saved. It
-ends by itself when three steps measure no movement (bottom of the list), after 60 steps, or at a
-64 MB canvas, and tells you which.
+The same logger now serves Windows and Android, and it writes each line straight to `hachimi.log` with
+no buffering, so the lines a crash cut off are on disk. It also limits itself:
 
-The v1 limits: chrome that animates (blinking highlights) can leak repeats, lists that never settle
-in the same place twice degrade the matching, the scrollbar column is excluded from matching but can
-still show up inside the image, and horizontal scroll is out of scope.
+- 10 MiB of ordinary lines per session, plus 1 MiB held back for errors. Past that only errors are
+  written, and the file closes when the reserve runs out.
+- Rate limits: 2000 lines at once then 30 a second for info and debug, 100 then 15 a second for
+  warnings and for errors. A single line is cut at 4 KiB.
+- Shedding is reported. You will see `rate-limited N log line(s)` and, at the cap,
+  `session log write limit reached (10 MiB); suppressing non-error logs`. If you are sending a log to
+  explain a stuck screen, look for those two lines first.
+- A non-error line no longer names the module that wrote it. Error lines still do.
+- Two startup lines, the native sqlite hook successes, are debug level now, so they only appear with
+  `debug_mode`.
 
-Status: the stitching math is held by unit tests (exact offset recovery, refusing coincidental
-matches, chrome once, clipboard layout). The capture, wheel and clipboard paths compile and have
-never run in a live game session until yours, so on first contact: if it captures black or scrolls
-the wrong window, that is new, and the log line and what screen you were on will fix it.
+## New from this fork since fork.4
+
+**Export career** is a button in the menu. One press writes the run as the game itself holds it: the
+character with card, grade, fan count and motivation, the five parameters and their caps, the aptitude
+grades, skill points, acquired skills with levels, skill hints with their levels and discounts, and the
+skill screen's rows with their prices when that screen was last open. The file lands as
+`career_<charaId>_<epoch>.json` in the game root, and the mod tells you the name or says why it refused.
+No pointer is remembered from a screen: the career state is stamped each time the game reads it, the
+career is re-derived by calling the game's own getter, and obscured numbers are decoded through the class
+that owns them.
+
+**Scrolling screenshot** got the input rewritten. The wheel leads now: the pointer is parked over the aim
+point with a real input move, so the widget the game raycasts for its scroll handler is the one under the
+cursor, and the notches go in after that. If no probe point moves, the same ladder retries as a real
+drag. A step counts only when the next frame can be placed under the last one, so a dialog closing behind
+a stray press is rejected rather than eating a row. The drag ends when the list comes to rest, and every
+step is logged.
+
+**A stalled cut-in or live screen has exits.** The Inspiration lever escalates rung by rung, and on a park
+it clicks the live's own Skip and the stalled cut's put-away door. Each action writes its own line.
+
+**More to report with `debug_mode`.** New probe and census lines cover the career skill buy screen, the
+cut scale and the helper skip, and the Venus flow.
 
 ## Install
 
-Close the game, replace `cri_mana_vpx.dll` in the game root, keep the original as a backup. The menu
-key (`Insert` by default) opens the menu; the Config Editor's Performance tab carries
-`skip_grand_live`, off. Everything here is client side presentation. No server call, purchase path,
-race simulation or save format is touched.
+Close the game, replace `cri_mana_vpx.dll` in the game root, keep the copy you had. The menu key
+(`Insert` by default) opens the menu, the Config Editor's Performance tab carries the switches. All of
+it is client side presentation: no server call, purchase path, race simulation or save format is
+touched.
